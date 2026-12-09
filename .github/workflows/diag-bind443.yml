@@ -1,0 +1,88 @@
+name: diag-bind443
+# Fork-only diagnostic: who holds port 443 when the emulator fails to bind.
+on:
+  push:
+    branches: [diag-bind443]
+permissions:
+  contents: read
+env:
+  EMULATOR_REPO: fullsend-ai/github-emulator
+  EMULATOR_REF: 504ed2280235330c80378bc242f37f8e97b7be91
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      idx: ${{ steps.m.outputs.idx }}
+    steps:
+      - id: m
+        env:
+          N: "150"
+        run: |
+          [[ "$N" =~ ^[0-9]+$ ]] && [ "$N" -le 256 ]
+          echo "idx=$(seq -s, 1 "$N" | sed 's/^/[/;s/$/]/')" >>"$GITHUB_OUTPUT"
+  probe:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        i: ${{ fromJSON(needs.plan.outputs.idx) }}
+    steps:
+      - name: Sampler (port 443, every 0.1 s)
+        run: |
+          sysctl net.ipv4.ip_local_port_range net.ipv4.ip_local_reserved_ports
+          sudo ss -Htanp | awk '$4 ~ /:443$/' || true
+          sudo nohup bash -c 'while :; do o=$(ss -Htanp | awk "\$4 ~ /:443\$/"); [ -n "$o" ] && { date +%T.%N; echo "$o"; }; sleep 0.1; done' 2>&1 | tee "$RUNNER_TEMP/ss443.log" >/dev/null &
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.EMULATOR_REPO }}
+          ref: ${{ env.EMULATOR_REF }}
+          path: .emulator
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: false
+      - name: Install emulator dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/emu-venv"
+          uv export -q --frozen --no-dev --no-emit-project --format requirements-txt --project .emulator -o "$RUNNER_TEMP/emu-requirements.txt"
+          uv pip install -q --python "$RUNNER_TEMP/emu-venv/bin/python" --require-hashes -r "$RUNNER_TEMP/emu-requirements.txt"
+      - name: Run job up to the stack start
+        env:
+          EMULATOR_DIR: ${{ github.workspace }}/.emulator
+          EMULATOR_PY: ${{ runner.temp }}/emu-venv/bin/python
+          STATE_DIR: ${{ runner.temp }}/bt-github-emulator
+          UPSTREAM_TOKEN: ${{ github.token }}
+          BEHAVIOUR_CAPABILITIES: runner-secret-overlay-guard,applier-branch-namespace,fetch-allowlist-gate
+        run: |
+          # Stop right after step 1 (stack start).
+          sed -i '/^# 2\. One App per mint role/i echo STACK_STARTED_OK; exit 0' e2e/behaviour/github-emulator/run-job.sh
+          set +e
+          e2e/behaviour/github-emulator/run-job.sh 2>&1 | tee "$RUNNER_TEMP/run.log"
+          rc=${PIPESTATUS[0]}
+          if grep -q 'Errno 98' "$RUNNER_TEMP/run.log"; then
+            echo "::error::REPRODUCED bind 443"
+            echo "--- ss443 samples (last 80 lines)"; tail -80 "$RUNNER_TEMP/ss443.log"
+            echo "--- all :443 now"; sudo ss -Htanp | awk '$4 ~ /:443$/'
+            echo "--- listeners"; sudo ss -Htlnp
+            echo "--- ps"; ps -eo pid,ppid,lstart,args --sort=start_time | tail -60
+          fi
+          exit "$rc"
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diag-${{ matrix.i }}
+          path: |
+            ${{ runner.temp }}/ss443.log
+            ${{ runner.temp }}/run.log
+            ${{ runner.temp }}/bt-github-emulator/**/*.log
+          if-no-files-found: warn
